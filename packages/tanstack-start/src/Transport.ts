@@ -96,11 +96,36 @@ export class ServerTransport implements DataTransportAbstraction {
   };
 }
 
+const subscribeToNothing = () => () => {};
+const getFalse = () => false;
+
 export class ClientTransport implements DataTransportAbstraction {
   private bufferedEvents: QueryEvent[] = [];
   private receivedValues: Record<string, unknown> = {};
+  /**
+   * Values that hydrating hooks wait for, by their `useId`.
+   * React requires a hook that suspended on a promise to call `use` with the
+   * same promise on every retry, so an entry stays until that hook commits.
+   */
+  private pendingValues = new Map<
+    string,
+    { promise: Promise<void>; resolve: () => void }
+  >();
+  private isWaitingForValues = true;
   constructor(incomingStream: Transported) {
     this.consume(incomingStream);
+    // Every value the server streamed is in an inline script of the document,
+    // so none can arrive after the document is parsed, even if the stream
+    // is still open.
+    if (typeof document !== "undefined" && document.readyState === "loading") {
+      document.addEventListener(
+        "DOMContentLoaded",
+        () => this.stopWaitingForValues(),
+        { once: true }
+      );
+    } else {
+      this.isWaitingForValues = false;
+    }
   }
 
   private async consume(stream: ReadableStream<QueryEvent | ValueEvent>) {
@@ -115,6 +140,7 @@ export class ClientTransport implements DataTransportAbstraction {
         const event = result.value;
         if (event.type === "value") {
           this.receivedValues[event.id] = event.value;
+          this.pendingValues.get(event.id)?.resolve();
         } else {
           this.bufferedEvents.push(event);
         }
@@ -126,6 +152,7 @@ export class ClientTransport implements DataTransportAbstraction {
       throw error;
     } finally {
       reader.releaseLock();
+      this.stopWaitingForValues();
     }
     this.rerunSimulatedQueries?.();
   }
@@ -153,12 +180,49 @@ export class ClientTransport implements DataTransportAbstraction {
     delete this.receivedValues[id];
   }
 
+  private stopWaitingForValues() {
+    this.isWaitingForValues = false;
+    for (const pendingValue of this.pendingValues.values()) {
+      pendingValue.resolve();
+    }
+  }
+
+  private waitForStreamedValue(id: string) {
+    let pendingValue = this.pendingValues.get(id);
+    if (!pendingValue) {
+      // Not `Promise.withResolvers`, which some supported browsers lack.
+      let resolve!: () => void;
+      const promise = new Promise<void>((resolvePromise) => {
+        resolve = resolvePromise;
+      });
+      pendingValue = { promise, resolve };
+      this.pendingValues.set(id, pendingValue);
+    }
+    return pendingValue.promise;
+  }
+
   useStaticValueRef = <T>(value: T): React.RefObject<T> => {
     const id = React.useId();
+    // The browser can start hydrating before the stream has delivered the
+    // value the server rendered with. Hydrating without it would mismatch the
+    // server HTML, so suspend until it arrives, keeping the server HTML in the
+    // meantime.
+    // The server snapshot is only read while hydrating. It is `true` only while
+    // the value is missing: a snapshot that differed from the client one after
+    // the value arrived would make React render the hook again after hydration.
+    const isHydratingWithoutValue = React.useSyncExternalStore(
+      subscribeToNothing,
+      getFalse,
+      () => this.isWaitingForValues && !(id in this.receivedValues)
+    );
+    if (isHydratingWithoutValue || this.pendingValues.has(id)) {
+      React.use(this.waitForStreamedValue(id));
+    }
     const streamedValue = this.getStreamedValue<T>(id);
     const dataValue = streamedValue !== undefined ? streamedValue : value;
     React.useEffect(() => {
       this.deleteStreamedValue(id);
+      this.pendingValues.delete(id);
     }, [id]);
     return React.useRef(dataValue);
   };
